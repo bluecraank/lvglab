@@ -3,7 +3,7 @@
 //! flex layouts. Used by the editor preview and for hit testing.
 
 use crate::coord::{Align, Coord, Unit, clamp_px};
-use crate::flags::{FlexAlign, ObjFlag, StateMask};
+use crate::flags::{FlexAlign, ObjFlag, ObjState, StateMask};
 use crate::style::{StyleProp, StyleValue};
 use crate::theme::StyleResolver;
 use crate::widget::{FlexLayout, Widget, WidgetId, WidgetKind};
@@ -256,9 +256,11 @@ impl<'a> Engine<'_, 'a> {
         let g = child.geometry;
         let fixed_w = (g.width.unit != Unit::Content).then(|| g.width.resolve(area.w, 0));
         let w = fixed_w.unwrap_or_else(|| self.content_size(child, path, area, None).0);
-        let h = match g.height.unit {
-            Unit::Content => self.content_size(child, path, area, Some(w)).1,
-            _ => g.height.resolve(area.h, 0),
+        let h = match (self.image_button_size(child), g.height.unit) {
+            // `lv_imgbtn_set_src` sets the height of the image, whatever height was set before.
+            (Some((_, image_h)), _) => image_h,
+            (None, Unit::Content) => self.content_size(child, path, area, Some(w)).1,
+            (None, _) => g.height.resolve(area.h, 0),
         };
         (w.max(0), h.max(0))
     }
@@ -273,6 +275,16 @@ impl<'a> Engine<'_, 'a> {
         let dx = g.x.resolve(area.w, 0);
         let dy = g.y.resolve(area.h, 0);
         Rect::new(ax + dx, ay + dy, w, h)
+    }
+
+    /// Size of the image an image button shows, if it has one that is known.
+    fn image_button_size(&self, widget: &Widget) -> Option<(i32, i32)> {
+        if widget.kind != WidgetKind::ImgButton {
+            return None;
+        }
+        let checked = widget.states.contains(&ObjState::Checked);
+        let (w, h) = self.measure.image_size(&image_button_image(widget, checked))?;
+        Some((clamp_px(w), clamp_px(h)))
     }
 
     /// Size of a content sized widget. `fixed_width` is known when only the
@@ -333,6 +345,11 @@ impl<'a> Engine<'_, 'a> {
             WidgetKind::Image => {
                 let (w, h) = self.measure.image_size(&widget.prop_text("src")).unwrap_or((50, 50));
                 (clamp_px(w), clamp_px(h))
+            }
+            // The content width is the width of the image; borders and padding do not count.
+            WidgetKind::ImgButton => {
+                let (w, h) = self.image_button_size(widget).unwrap_or((50, 50));
+                return (fixed_width.unwrap_or(w), h);
             }
             WidgetKind::AnimImg => {
                 let first = widget.prop_text("images").lines().next().unwrap_or_default().trim().to_owned();
@@ -526,6 +543,13 @@ fn distribute(place: FlexAlign, free: i32, count: usize, gap: i32) -> (i32, i32)
     }
 }
 
+/// Name of the image an image button shows: LVGL falls back to the released
+/// image when the checked state has none.
+pub fn image_button_image(widget: &Widget, checked: bool) -> String {
+    let name = if checked { widget.prop_text("checked_released") } else { String::new() };
+    if name.is_empty() { widget.prop_text("released") } else { name }
+}
+
 /// Parses `x,y x,y ...` (also accepts `;` as separator).
 pub fn parse_points(text: &str) -> Vec<(i32, i32)> {
     text.split([' ', ';', '\n'])
@@ -613,6 +637,44 @@ mod tests {
         label.set_prop("text", crate::prop::PropValue::Text("abcd".into()));
         screen.children.push(label);
         assert_eq!(layout_of(&screen)[1], Rect::new(0, 0, 40, 16));
+    }
+
+    #[test]
+    fn image_button_has_the_size_of_its_image() {
+        struct Images;
+        impl Measure for Images {
+            fn text_size(&self, _: &str, _: &str, _: i32, _: i32, _: Option<i32>) -> (i32, i32) {
+                (0, 0)
+            }
+            fn line_height(&self, _: &str) -> i32 {
+                16
+            }
+            fn image_size(&self, image: &str) -> Option<(i32, i32)> {
+                (image == "play.png").then_some((64, 48))
+            }
+        }
+        let rect = |width: Coord, height: Coord, image: &str| {
+            let mut screen = Widget::new(WidgetKind::Screen, WidgetId(1), "S");
+            let mut button = Widget::new(WidgetKind::ImgButton, WidgetId(2), "B");
+            button.geometry.align = Align::TopLeft;
+            button.geometry.x = Coord::px(10);
+            button.geometry.y = Coord::px(20);
+            button.geometry.width = width;
+            button.geometry.height = height;
+            button.set_prop("released", crate::prop::PropValue::Image(image.into()));
+            screen.children.push(button);
+            let theme = Theme::new(&ThemeSettings::default(), &DisplaySettings::default(), Default::default());
+            let resolver = StyleResolver::new(&theme);
+            Layout::compute(&screen, 320, 240, &resolver, &Images, None).nodes[1].rect
+        };
+        assert_eq!(rect(Coord::content(), Coord::content(), "play.png"), Rect::new(10, 20, 64, 48));
+        assert_eq!(
+            rect(Coord::px(100), Coord::px(30), "play.png"),
+            Rect::new(10, 20, 100, 48),
+            "LVGL forces the height"
+        );
+        assert_eq!(rect(Coord::px(100), Coord::px(30), ""), Rect::new(10, 20, 100, 30));
+        assert_eq!(rect(Coord::content(), Coord::content(), ""), Rect::new(10, 20, 50, 50), "stays selectable");
     }
 
     #[test]

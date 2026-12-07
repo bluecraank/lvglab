@@ -410,6 +410,28 @@ impl<'a> Renderer<'a> {
         true
     }
 
+    /// An image button: the image starts at the top left and repeats along the width.
+    fn image_tiled(&self, name: &str, rect: Rect, look: &Look) -> bool {
+        let Some(texture) = self.assets.image(name) else { return false };
+        let size = vec2(texture.size[0] as f32, texture.size[1] as f32) * self.zoom;
+        if size.x <= 0.0 {
+            return false;
+        }
+        let mut tint = Color32::from_white_alpha((look.img_opa * 255.0) as u8);
+        if let Some(recolor) = look.img_recolor {
+            tint = blend(tint, recolor);
+        }
+        let mut mesh = Mesh::with_texture(texture.handle.id());
+        let mut x = rect.left();
+        while x < rect.right() {
+            let tile = Rect::from_min_size(pos2(x, rect.top()), size);
+            mesh.add_rect_with_uv(tile, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
+            x += size.x;
+        }
+        self.painter.with_clip_rect(rect.intersect(self.painter.clip_rect())).add(mesh);
+        true
+    }
+
     fn placeholder(&self, rect: Rect, label: &str) {
         let color = Color32::from_rgba_unmultiplied(128, 128, 128, 160);
         self.painter.rect_stroke(rect, 2, Stroke::new(1.0_f32, color), StrokeKind::Inside);
@@ -485,11 +507,8 @@ impl<'a> Renderer<'a> {
                 }
             }
             WidgetKind::ImgButton => {
-                let key = if state.contains(ObjState::Checked) { "checked_released" } else { "released" };
-                let name = widget.prop_text(key);
-                if !self.image(&name, rect, &main, 1.0, 0.0)
-                    && !self.image(&widget.prop_text("released"), rect, &main, 1.0, 0.0)
-                {
+                let name = lay::image_button_image(widget, state.contains(ObjState::Checked));
+                if !self.image_tiled(&name, rect, &main) {
                     self.placeholder(rect, "IMGBTN");
                 }
             }
