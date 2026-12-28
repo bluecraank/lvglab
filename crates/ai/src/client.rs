@@ -1,6 +1,9 @@
 //! Minimal client for the Claude Messages API (raw HTTPS; there is no
 //! official Rust SDK). Streams the response so long designs do not hit
 //! HTTP timeouts.
+//!
+//! [`Backend::Local`] talks to any OpenAI-compatible server on the user's
+//! computer (LM Studio, Ollama, llama.cpp …) with the same chat format.
 
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
@@ -22,11 +25,22 @@ pub const MODELS: &[(&str, &str)] = &[
     ("claude-haiku-5-5", "Claude Haiku 5.5"),
 ];
 
+/// Where a request is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// The Anthropic Messages API.
+    Claude,
+    /// An OpenAI-compatible server on the user's computer; holds its base
+    /// URL including `/v1`, e.g. `http://localhost:1234/v1`.
+    Local(String),
+}
+
 /// Effort levels (`output_config.effort`).
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub backend: Backend,
     pub api_key: String,
     pub model: String,
     pub effort: String,
@@ -100,6 +114,18 @@ pub fn generate(
     user: &str,
     mut on_progress: impl FnMut(usize),
 ) -> Result<Answer, AiError> {
+    match &config.backend {
+        Backend::Claude => generate_claude(config, system, user, &mut on_progress),
+        Backend::Local(url) => generate_local(config, url, system, user, &mut on_progress),
+    }
+}
+
+fn generate_claude(
+    config: &Config,
+    system: &str,
+    user: &str,
+    on_progress: &mut impl FnMut(usize),
+) -> Result<Answer, AiError> {
     if config.api_key.trim().is_empty() {
         return Err(AiError::MissingKey);
     }
@@ -120,7 +146,7 @@ pub fn generate(
         Err(ureq::Error::Status(status, response)) => return Err(status_error(status, response)),
         Err(err) => return Err(AiError::Network(err.to_string())),
     };
-    let stream = read_stream(BufReader::new(response.into_reader()), &mut on_progress)?;
+    let stream = read_stream(BufReader::new(response.into_reader()), on_progress)?;
     match stream.stop_reason.as_deref() {
         Some("refusal") => return Err(AiError::Refused),
         Some("max_tokens") => return Err(AiError::Truncated),
@@ -129,6 +155,92 @@ pub fn generate(
     let design =
         serde_json::from_str::<Design>(stream.text.trim()).map_err(|e| AiError::InvalidAnswer(e.to_string()))?;
     Ok(Answer { design, usage: stream.usage, model: stream.model })
+}
+
+/// Builds the request body of the OpenAI chat format. Kept separate for tests.
+fn local_request_body(config: &Config, system: &str, user: &str) -> Value {
+    json!({
+        "model": config.model,
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    })
+}
+
+/// Sends the request to a local OpenAI-compatible server. Local servers do
+/// not enforce structured output, so the answer is read leniently.
+fn generate_local(
+    config: &Config,
+    base: &str,
+    system: &str,
+    user: &str,
+    on_progress: &mut impl FnMut(usize),
+) -> Result<Answer, AiError> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(300))
+        .build();
+    let url = format!("{}/chat/completions", base.trim().trim_end_matches('/'));
+    let response = match agent
+        .post(&url)
+        .set("content-type", "application/json")
+        .send_json(local_request_body(config, system, user))
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => return Err(status_error(status, response)),
+        Err(err) => return Err(AiError::Network(err.to_string())),
+    };
+    let stream = read_openai_stream(BufReader::new(response.into_reader()), on_progress)?;
+    if stream.stop_reason.as_deref() == Some("length") {
+        return Err(AiError::Truncated);
+    }
+    let design = parse_design(&stream.text)?;
+    Ok(Answer { design, usage: stream.usage, model: stream.model })
+}
+
+/// Reads the server-sent events of an OpenAI chat completion stream.
+fn read_openai_stream(reader: impl BufRead, on_progress: &mut impl FnMut(usize)) -> Result<Stream, AiError> {
+    let mut stream = Stream::default();
+    for line in reader.lines() {
+        let line = line.map_err(|e| AiError::Network(e.to_string()))?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(model) = event["model"].as_str() {
+            stream.model = model.to_owned();
+        }
+        if let Some(usage) = event.get("usage") {
+            stream.usage.input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
+            stream.usage.output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        let Some(choice) = event["choices"].get(0) else { continue };
+        if let Some(text) = choice["delta"]["content"].as_str() {
+            stream.text.push_str(text);
+            on_progress(stream.text.len());
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            stream.stop_reason = Some(reason.to_owned());
+        }
+    }
+    Ok(stream)
+}
+
+/// Parses the design from a local answer, which may be wrapped in a markdown
+/// code fence or surrounded by prose.
+fn parse_design(text: &str) -> Result<Design, AiError> {
+    let text = text.trim();
+    if let Ok(design) = serde_json::from_str::<Design>(text) {
+        return Ok(design);
+    }
+    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else {
+        return Err(AiError::InvalidAnswer("the answer contains no JSON".to_owned()));
+    };
+    serde_json::from_str::<Design>(&text[start..=end]).map_err(|e| AiError::InvalidAnswer(e.to_string()))
 }
 
 fn status_error(status: u16, response: ureq::Response) -> AiError {
@@ -200,7 +312,7 @@ mod tests {
     use super::*;
 
     fn config(model: &str) -> Config {
-        Config { api_key: "k".into(), model: model.into(), effort: "medium".into() }
+        Config { backend: Backend::Claude, api_key: "k".into(), model: model.into(), effort: "medium".into() }
     }
 
     #[test]
@@ -241,5 +353,78 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
     fn missing_key_fails_early() {
         let config = Config { api_key: " ".into(), ..config("claude-opus-5-5") };
         assert!(matches!(generate(&config, "", "", |_| {}), Err(AiError::MissingKey)));
+    }
+
+    #[test]
+    fn local_body_uses_the_openai_chat_format() {
+        let config = Config { backend: Backend::Local("http://localhost:1234/v1".into()), ..config("qwen2.5-coder") };
+        let body = local_request_body(&config, "sys", "user");
+        assert_eq!(body["model"], "qwen2.5-coder");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0], json!({"role": "system", "content": "sys"}));
+        assert_eq!(body["messages"][1], json!({"role": "user", "content": "user"}));
+        assert!(body.get("max_tokens").is_none(), "local servers pick their own limits");
+    }
+
+    #[test]
+    fn parses_the_openai_event_stream() {
+        let events = "data: {\"model\":\"qwen2.5-coder\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+data: {\"model\":\"qwen2.5-coder\",\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\"}}]}\n\n\
+data: {\"model\":\"qwen2.5-coder\",\"choices\":[{\"delta\":{\"content\":\"\\\"ok\\\",\\\"screens\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+        let mut progress = 0;
+        let stream = read_openai_stream(events.as_bytes(), &mut |n| progress = n).unwrap();
+        assert_eq!(stream.text, r#"{"summary":"ok","screens":[]}"#);
+        assert_eq!(stream.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(stream.model, "qwen2.5-coder");
+        assert_eq!(progress, stream.text.len());
+    }
+
+    #[test]
+    fn local_generate_reads_a_server_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Answer first, then read: reading to the end would wait for the
+            // client, which waits for the answer.
+            let body = "data: {\"model\":\"qwen2.5-coder\",\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"ok\\\",\\\"screens\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\
+data: [DONE]\n\n";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).ok();
+            sender.send(String::from_utf8_lossy(&request).into_owned()).unwrap();
+        });
+        let config = Config {
+            backend: Backend::Local(format!("http://{addr}/v1")),
+            api_key: String::new(),
+            model: "qwen2.5-coder".into(),
+            effort: "medium".into(),
+        };
+        let answer = generate(&config, "sys", "user", |_| {}).unwrap();
+        assert_eq!(answer.design.summary, "ok");
+        assert_eq!(answer.model, "qwen2.5-coder");
+        let request = receiver.recv().unwrap();
+        assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"), "{request}");
+        assert!(request.contains(r#""model":"qwen2.5-coder""#), "{request}");
+        assert!(!request.contains("x-api-key"), "a local server needs no key");
+    }
+
+    #[test]
+    fn a_local_answer_may_be_fenced_or_surrounded_by_prose() {
+        let fenced = "Here is the design:\n```json\n{\"summary\":\"ok\",\"screens\":[]}\n```\nEnjoy!";
+        let design = parse_design(fenced).unwrap();
+        assert_eq!(design.summary, "ok");
+        assert!(matches!(parse_design("no JSON here"), Err(AiError::InvalidAnswer(_))));
     }
 }

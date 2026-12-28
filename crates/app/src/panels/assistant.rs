@@ -16,10 +16,20 @@ const EXAMPLES: &[&str] = &[
 ];
 
 pub fn show(ui: &mut egui::Ui, studio: &mut Studio) {
-    let model = lvglab_ai::MODELS.iter().find(|(id, _)| *id == studio.settings.ai_model).map_or("", |(_, name)| *name);
+    let subtitle = if studio.settings.ai_local {
+        let model = studio.settings.ai_local_model.trim();
+        if model.is_empty() {
+            tr("Local server").to_owned()
+        } else {
+            model.to_owned()
+        }
+    } else {
+        let model = lvglab_ai::MODELS.iter().find(|(id, _)| *id == studio.settings.ai_model).map_or("", |(_, name)| *name);
+        format!("{model} · {}", tr(effort_label(&studio.settings.ai_effort)))
+    };
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr("AI assistant")).strong());
-        muted(ui, format!("{model} · {}", tr(effort_label(&studio.settings.ai_effort))));
+        muted(ui, subtitle);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button(crate::icons::GEAR).on_hover_text(tr("Preferences")).clicked() {
                 studio.show_preferences = true;
@@ -35,7 +45,7 @@ pub fn show(ui: &mut egui::Ui, studio: &mut Studio) {
     egui::TopBottomPanel::bottom("assistant_composer")
         .frame(Frame::new().inner_margin(Margin::symmetric(0, 6)))
         .show_inside(ui, |ui| composer(ui, studio));
-    if studio.settings.api_key().is_empty() {
+    if !studio.settings.ai_local && studio.settings.api_key().is_empty() {
         egui::TopBottomPanel::top("assistant_key_hint").frame(Frame::new()).show_inside(ui, |ui| key_hint(ui, studio));
     }
     egui::CentralPanel::default().frame(Frame::new()).show_inside(ui, |ui| {
