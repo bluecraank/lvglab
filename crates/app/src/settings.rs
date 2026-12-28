@@ -9,6 +9,8 @@ use crate::i18n::Language;
 
 pub const STORAGE_KEY: &str = "lvglab.settings";
 const MAX_RECENT: usize = 10;
+/// Base URL offered for a local OpenAI-compatible server (LM Studio).
+const DEFAULT_LOCAL_URL: &str = "http://localhost:1234/v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
@@ -119,6 +121,12 @@ pub struct AppSettings {
     pub ai_api_key: String,
     pub ai_model: String,
     pub ai_effort: String,
+    /// Sends the requests to a local OpenAI-compatible server instead of Claude.
+    pub ai_local: bool,
+    /// Base URL of the local server, including `/v1`.
+    pub ai_local_url: String,
+    /// The model name the local server serves.
+    pub ai_local_model: String,
     pub recent: Vec<PathBuf>,
     /// Choices of the last new project, offered again.
     pub new_project: NewProjectDefaults,
@@ -161,6 +169,9 @@ impl Default for AppSettings {
             ai_api_key: String::new(),
             ai_model: lvglab_ai::MODELS[0].0.to_owned(),
             ai_effort: "medium".to_owned(),
+            ai_local: false,
+            ai_local_url: DEFAULT_LOCAL_URL.to_owned(),
+            ai_local_model: String::new(),
             recent: Vec::new(),
             new_project: NewProjectDefaults::default(),
             tour_done: false,
@@ -191,6 +202,17 @@ impl AppSettings {
         }
     }
 
+    /// The assistant configuration for a request.
+    pub fn ai_config(&self) -> lvglab_ai::Config {
+        let backend = if self.ai_local {
+            lvglab_ai::Backend::Local(self.ai_local_url.clone())
+        } else {
+            lvglab_ai::Backend::Claude
+        };
+        let model = if self.ai_local { self.ai_local_model.clone() } else { self.ai_model.clone() };
+        lvglab_ai::Config { backend, api_key: self.api_key(), model, effort: self.ai_effort.clone() }
+    }
+
     /// Clamps values that may come from an older or edited settings file.
     pub fn sanitize(&mut self) {
         self.ui_scale = self.ui_scale.clamp(0.6, 2.0);
@@ -203,6 +225,9 @@ impl AppSettings {
         }
         if !lvglab_ai::EFFORTS.contains(&self.ai_effort.as_str()) {
             self.ai_effort = "medium".to_owned();
+        }
+        if self.ai_local && self.ai_local_url.trim().is_empty() {
+            self.ai_local_url = DEFAULT_LOCAL_URL.to_owned();
         }
     }
 }
@@ -233,5 +258,19 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(r#"{"grid_size": 8}"#).unwrap();
         assert_eq!(settings.grid_size, 8);
         assert_eq!(settings.history_limit, 300);
+        assert!(!settings.ai_local);
+    }
+
+    #[test]
+    fn ai_config_follows_the_provider() {
+        let mut settings = AppSettings { ai_local: true, ai_local_url: String::new(), ai_local_model: "qwen2.5-coder".into(), ..AppSettings::default() };
+        settings.sanitize();
+        assert_eq!(settings.ai_local_url, DEFAULT_LOCAL_URL);
+        let config = settings.ai_config();
+        assert_eq!(config.backend, lvglab_ai::Backend::Local(DEFAULT_LOCAL_URL.to_owned()));
+        assert_eq!(config.model, "qwen2.5-coder");
+        settings.ai_local = false;
+        assert_eq!(settings.ai_config().backend, lvglab_ai::Backend::Claude);
+        assert_eq!(settings.ai_config().model, lvglab_ai::MODELS[0].0);
     }
 }

@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
 use eframe::egui;
-use lvglab_ai::{AiError, Answer, Config, Scope, Usage};
+use lvglab_ai::{AiError, Answer, Scope, Usage};
 use lvglab_model::WidgetId;
 
 use crate::app::Studio;
@@ -84,11 +84,7 @@ impl Studio {
         if request.is_empty() || self.assistant.is_running() || crate::sandbox::active() {
             return;
         }
-        let config = Config {
-            api_key: self.settings.api_key(),
-            model: self.settings.ai_model.clone(),
-            effort: self.settings.ai_effort.clone(),
-        };
+        let config = self.settings.ai_config();
         let target = self.assistant.target;
         let scope = match target {
             Target::CurrentScreen => Scope::EditScreen(self.screen),

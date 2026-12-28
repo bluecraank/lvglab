@@ -268,9 +268,12 @@ Keyboard shortcuts:
 ## AI assistant
 
 The **AI assistant** panel builds interfaces from a description, e.g. *"Settings screen with three
-switches and a back button"* or *"make all buttons rounder"*. It uses Claude by Anthropic.
+switches and a back button"* or *"make all buttons rounder"*. It uses Claude by Anthropic, or a
+local model through any OpenAI-compatible server (LM Studio, Ollama, llama.cpp …) when you pick
+**Local server** under **Edit → Preferences → AI assistant**; then no API key is needed and the
+requests stay on your computer.
 
-1. Create an API key at [console.anthropic.com](https://console.anthropic.com/settings/keys).
+1. Create an API key at [console.anthropic.com](https://console.anthropic.com/settings/keys) (or run a local server and enter its address and model name).
 2. Enter it under **Edit → Preferences → AI assistant**, or set the environment variable `ANTHROPIC_API_KEY`.
 3. Choose **Change current screen** or **New screen**, describe what you want and press **Send** (Ctrl+Enter).
 

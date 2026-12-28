@@ -12,7 +12,7 @@ pub mod convert;
 pub mod prompt;
 pub mod spec;
 
-pub use client::{AiError, Answer, Config, EFFORTS, MODELS, Usage};
+pub use client::{AiError, Answer, Backend, Config, EFFORTS, MODELS, Usage};
 pub use convert::{Applied, apply};
 pub use prompt::Scope;
 pub use spec::Design;
